@@ -24,7 +24,7 @@ Changed files: `src/background.rs` (new), `crates/rustudio-engine/src/theme.rs` 
 
 ## Known limits
 
-- **Not yet compiled by the author.** The patch was written without a Rust build available, so the first workflow run is the first compile. Fix any compiler error it reports before relying on the APK.
+- **Compiles and packages in CI, but has not been run on a device.** How it looks (panel opacity, readability, the mobile menu button) is unchecked. Tune *Dim* and *Panel opacity* in the settings window.
 - **Video on Android:** rustudio decodes video through the system's libvpx, and the Android build does not bundle it. On a phone without it the window says so and an image works. Video works on desktop builds with libvpx installed.
 - No blur (only dim), no MP4/GIF/WebP. Convert a video with `ffmpeg -i in.mp4 -c:v libvpx-vp9 -an out.webm`.
 - The 3D viewport is drawn by the engine as before; the background shows around it, behind the panels and the start page.
