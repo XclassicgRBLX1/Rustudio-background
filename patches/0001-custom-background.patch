@@ -79,7 +79,7 @@ index 88cf258..3aebeb0 100644
              theme::apply(&ctx);
 diff --git a/src/background.rs b/src/background.rs
 new file mode 100644
-index 0000000..8773292
+index 0000000..7ce388d
 --- /dev/null
 +++ b/src/background.rs
 @@ -0,0 +1,537 @@
@@ -401,7 +401,7 @@ index 0000000..8773292
 +        // A file dropped on the window counts only while the Background window is open,
 +        // so dropping places and assets elsewhere is never taken for a background.
 +        if self.open {
-+            let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path().map(|p| p.to_path_buf())).collect());
++            let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
 +            if let Some(p) = dropped.into_iter().find(|p| kind_of(p).is_some()) {
 +                self.choose(&p);
 +            }
