@@ -1,0 +1,681 @@
+diff --git a/crates/rustudio-engine/src/theme.rs b/crates/rustudio-engine/src/theme.rs
+index 655d843..dba2861 100644
+--- a/crates/rustudio-engine/src/theme.rs
++++ b/crates/rustudio-engine/src/theme.rs
+@@ -245,13 +245,37 @@ static SLOT_BUTTON_PADDING_Y: AtomicU32 = AtomicU32::new(defaults::BUTTON_PADDIN
+ static SLOT_TAB_BAR_HEIGHT: AtomicU32 = AtomicU32::new(defaults::TAB_BAR_HEIGHT.to_bits());
+ static SLOT_DOCK_SEPARATOR_WIDTH: AtomicU32 = AtomicU32::new(defaults::DOCK_SEPARATOR_WIDTH.to_bits());
+ 
++/// Opacity (0..=255) of the surfaces a custom window background shows through
++/// (`bg`, `panel`, `panel_dark`). 255 is the normal solid theme; src/background.rs
++/// lowers it while a background image or video is on.
++static PANEL_ALPHA: AtomicU8 = AtomicU8::new(255);
++
++/// `c` with its alpha scaled by [`PANEL_ALPHA`].
++#[inline]
++fn translucent(c: Color32) -> Color32 {
++    let a = PANEL_ALPHA.load(Ordering::Relaxed);
++    if a == 255 {
++        return c;
++    }
++    let [r, g, b, ca] = c.to_srgba_unmultiplied();
++    Color32::from_rgba_unmultiplied(r, g, b, (u16::from(ca) * u16::from(a) / 255) as u8)
++}
++
++/// Sets the panel opacity. The theme revision moves only when the value
++/// changes, so the egui visuals are rebuilt once and not every frame.
++pub fn set_panel_alpha(alpha: u8) {
++    if PANEL_ALPHA.swap(alpha, Ordering::Relaxed) != alpha {
++        THEME_REV.fetch_add(1, Ordering::Release);
++    }
++}
++
+ #[inline]
+ pub fn bg() -> Color32 {
+-    load_color(&SLOT_BG)
++    translucent(load_color(&SLOT_BG))
+ }
+ #[inline]
+ pub fn panel() -> Color32 {
+-    load_color(&SLOT_PANEL)
++    translucent(load_color(&SLOT_PANEL))
+ }
+ #[inline]
+ pub fn panel_alt() -> Color32 {
+@@ -259,7 +283,7 @@ pub fn panel_alt() -> Color32 {
+ }
+ #[inline]
+ pub fn panel_dark() -> Color32 {
+-    load_color(&SLOT_PANEL_DARK)
++    translucent(load_color(&SLOT_PANEL_DARK))
+ }
+ #[inline]
+ pub fn menu_bar() -> Color32 {
+@@ -545,7 +569,9 @@ pub fn apply(ctx: &egui::Context) {
+         Appearance::Light => egui::Visuals::light(),
+     };
+     v.panel_fill = panel();
+-    v.window_fill = panel();
++    // Menus, tooltips and windows stay solid over a custom background (they sit
++    // on top of everything and must stay readable).
++    v.window_fill = load_color(&SLOT_PANEL);
+     v.extreme_bg_color = panel_dark();
+     v.faint_bg_color = faint_bg();
+     v.override_text_color = Some(text());
+diff --git a/src/app.rs b/src/app.rs
+index 88cf258..3aebeb0 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -5802,6 +5802,10 @@ impl RustudioApp {
+         let _frame_scope = rustudio_core::bench::scope("frame");
+         rustudio_core::sim_clock::advance();
+         let ctx = ui.ctx().clone();
++        // The custom background goes down first, behind every panel, and
++        // sets how see-through the panels are before the theme is rebuilt.
++        crate::background::paint(ui, self.ed.harness.plain());
++        crate::background::window(&ctx);
+         let cur_theme_rev = theme::rev();
+         if cur_theme_rev != self.applied_theme_rev {
+             theme::apply(&ctx);
+diff --git a/src/background.rs b/src/background.rs
+new file mode 100644
+index 0000000..bd78e1e
+--- /dev/null
++++ b/src/background.rs
+@@ -0,0 +1,537 @@
++//! A custom window background: an image (PNG / JPEG) or a looping WebM video
++//! (VP8 / VP9) painted behind every panel. While one is on, the panel fills
++//! turn translucent (`theme::set_panel_alpha`) so it shows through.
++//!
++//! Opened from View > Background… (and the Controls tab of the mobile menu).
++//! While that window is open a file dropped on the app window is used too.
++//! The chosen file is copied into the config folder, so moving or deleting
++//! the original keeps the background. The settings are saved in
++//! `<config>/rustudio/background.json`; like the other saved preferences they
++//! are read only for runs a person drives, never for tests or screenshots.
++//!
++//! Video is decoded on its own thread with the engine's libvpx loader
++//! (`media_video.rs`), so it needs libvpx on the device. Without it (the
++//! Android build does not bundle one) the window says so and an image works.
++
++use std::path::{Path, PathBuf};
++use std::sync::{Arc, Mutex};
++
++use egui::{Color32, Rect, TextureHandle, TextureOptions};
++use serde::{Deserialize, Serialize};
++
++#[cfg(not(target_arch = "wasm32"))]
++use std::sync::atomic::{AtomicBool, Ordering};
++#[cfg(not(target_arch = "wasm32"))]
++use std::time::Duration;
++
++#[cfg(any(target_os = "ios", target_os = "android"))]
++use rustudio_core::ios_dialog as rfd;
++
++/// Largest side kept for an image texture; bigger pictures are shrunk on load.
++const MAX_IMAGE_SIDE: u32 = 2560;
++/// Largest side of a decoded video frame uploaded to the GPU.
++#[cfg(not(target_arch = "wasm32"))]
++const MAX_VIDEO_SIDE: u32 = 960;
++#[cfg(not(target_arch = "wasm32"))]
++const VIDEO_REPAINT: Duration = Duration::from_millis(33);
++
++#[derive(Clone, Serialize, Deserialize)]
++#[serde(default)]
++struct Config {
++    enabled: bool,
++    /// The stored copy of the chosen file, a name inside the background folder.
++    file: String,
++    /// 0..=1: how much black is laid over the picture.
++    dim: f32,
++    /// 0.05..=1: how opaque the panels stay (1 is the normal solid theme).
++    panel_opacity: f32,
++}
++
++impl Default for Config {
++    fn default() -> Self {
++        Self {
++            enabled: true,
++            file: String::new(),
++            dim: 0.35,
++            panel_opacity: 0.6,
++        }
++    }
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Kind {
++    Image,
++    Video,
++}
++
++fn kind_of(p: &Path) -> Option<Kind> {
++    match p.extension()?.to_str()?.to_ascii_lowercase().as_str() {
++        "png" | "jpg" | "jpeg" => Some(Kind::Image),
++        "webm" => Some(Kind::Video),
++        _ => None,
++    }
++}
++
++fn dir() -> PathBuf {
++    rustudio_core::paths::config().join("rustudio")
++}
++
++fn store_dir() -> PathBuf {
++    dir().join("background")
++}
++
++fn config_path() -> PathBuf {
++    dir().join("background.json")
++}
++
++fn read_config() -> Config {
++    std::fs::read_to_string(config_path())
++        .ok()
++        .and_then(|t| serde_json::from_str(&t).ok())
++        .unwrap_or_default()
++}
++
++// ------------------------------------------------------------------- media
++
++enum Media {
++    None,
++    Image(TextureHandle),
++    #[cfg(not(target_arch = "wasm32"))]
++    Video(Video),
++}
++
++fn load_image(ctx: &egui::Context, path: &Path) -> Result<TextureHandle, String> {
++    let img = image::open(path).map_err(|e| format!("Could not read the image: {e}"))?;
++    let img = if img.width().max(img.height()) > MAX_IMAGE_SIDE {
++        img.thumbnail(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE)
++    } else {
++        img
++    };
++    let rgba = img.to_rgba8();
++    let size = [rgba.width() as usize, rgba.height() as usize];
++    let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
++    Ok(ctx.load_texture("rustudio_background_image", color, TextureOptions::LINEAR))
++}
++
++/// A WebM playing on a worker thread. The worker keeps the newest frame in
++/// `shared`; the UI turns it into a texture when a new one is there.
++#[cfg(not(target_arch = "wasm32"))]
++struct Video {
++    shared: Arc<VideoShared>,
++    tex: Option<TextureHandle>,
++    seen: u64,
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++struct VideoShared {
++    stop: AtomicBool,
++    frame: Mutex<Option<(u64, [usize; 2], Vec<u8>)>>,
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++impl Drop for Video {
++    fn drop(&mut self) {
++        self.shared.stop.store(true, Ordering::Relaxed);
++    }
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++impl Video {
++    fn start(path: &Path) -> Result<Video, String> {
++        use rustudio_engine::runtime::domains::media::video as vid;
++        if !vid::decoder_available() {
++            return Err("This device has no libvpx, so a video background is not available here. Use an image instead.".into());
++        }
++        let bytes = std::fs::read(path).map_err(|e| format!("Could not read the video: {e}"))?;
++        let track = vid::demux(Arc::new(bytes)).ok_or("That is not a WebM file with a VP8 or VP9 video track.")?;
++        let track = Arc::new(track);
++        let len = if track.len > 0.0 {
++            track.len
++        } else {
++            track.packets.last().map_or(0.0, |p| p.t)
++        };
++        if track.packets.is_empty() || len <= 0.0 {
++            return Err("That WebM file has no video frames.".into());
++        }
++        let mut decoder = vid::Decoder::new(track.clone()).ok_or("The VP8/VP9 decoder could not start.")?;
++        let shared = Arc::new(VideoShared {
++            stop: AtomicBool::new(false),
++            frame: Mutex::new(None),
++        });
++        let worker = shared.clone();
++        std::thread::Builder::new()
++            .name("background-video".into())
++            .spawn(move || {
++                let started = std::time::Instant::now();
++                let mut seq = 0u64;
++                let mut shown = f64::NAN;
++                while !worker.stop.load(Ordering::Relaxed) {
++                    let t = started.elapsed().as_secs_f64() % len;
++                    if let Some(f) = decoder.frame_at(t) {
++                        if f.t != shown {
++                            shown = f.t;
++                            let (w, h, rgba) = vid::fit(f, MAX_VIDEO_SIDE);
++                            seq += 1;
++                            if let Ok(mut slot) = worker.frame.lock() {
++                                *slot = Some((seq, [w as usize, h as usize], rgba));
++                            }
++                        }
++                    }
++                    std::thread::sleep(Duration::from_millis(8));
++                }
++            })
++            .map_err(|e| format!("Could not start the video thread: {e}"))?;
++        Ok(Video { shared, tex: None, seen: 0 })
++    }
++
++    /// Uploads the worker's newest frame when there is one.
++    fn pump(&mut self, ctx: &egui::Context) {
++        let fresh = match self.shared.frame.lock() {
++            Ok(mut slot) => match slot.as_ref() {
++                Some((seq, _, _)) if *seq != self.seen => slot.take(),
++                _ => None,
++            },
++            Err(_) => None,
++        };
++        let Some((seq, size, rgba)) = fresh else { return };
++        self.seen = seq;
++        let color = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
++        match &mut self.tex {
++            Some(t) => t.set(color, TextureOptions::LINEAR),
++            None => self.tex = Some(ctx.load_texture("rustudio_background_video", color, TextureOptions::LINEAR)),
++        }
++    }
++}
++
++// ------------------------------------------------------------------- state
++
++struct State {
++    cfg: Config,
++    /// The saved settings have been read.
++    loaded: bool,
++    media: Media,
++    /// `cfg.file` as it was when `media` was built; empty forces a rebuild.
++    media_for: String,
++    open: bool,
++    error: Option<String>,
++    path_input: String,
++    /// Slider changes not yet written to disk (written once the pointer is up).
++    dirty: bool,
++    /// A file picked in the dialog, waiting for the next frame.
++    picked: Arc<Mutex<Option<PathBuf>>>,
++}
++
++static STATE: Mutex<Option<State>> = Mutex::new(None);
++
++fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
++    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
++    let state = guard.get_or_insert_with(|| State {
++        cfg: Config::default(),
++        loaded: false,
++        media: Media::None,
++        media_for: String::new(),
++        open: false,
++        error: None,
++        path_input: String::new(),
++        dirty: false,
++        picked: Arc::new(Mutex::new(None)),
++    });
++    f(state)
++}
++
++/// Shows the Background window.
++pub fn open() {
++    with(|s| s.open = true);
++}
++
++/// Paints the background behind everything and sets how see-through the panels
++/// are. Call first in the frame, before any panel. `person_driven` is false
++/// for test and scripted runs, which keep the solid theme.
++pub fn paint(ui: &egui::Ui, person_driven: bool) {
++    if !person_driven {
++        return;
++    }
++    let ctx = ui.ctx().clone();
++    with(|s| {
++        s.tick(&ctx);
++        let active = s.cfg.enabled && !matches!(s.media, Media::None);
++        let alpha = if active {
++            (s.cfg.panel_opacity.clamp(0.05, 1.0) * 255.0).round() as u8
++        } else {
++            255
++        };
++        rustudio_engine::theme::set_panel_alpha(alpha);
++        if !active {
++            return;
++        }
++        let rect = ui.max_rect();
++        if let Some(tex) = s.texture() {
++            let uv = cover_uv(tex.size_vec2(), rect.size());
++            ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
++        }
++        let dim = (s.cfg.dim.clamp(0.0, 0.9) * 255.0).round() as u8;
++        if dim > 0 {
++            ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(dim));
++        }
++    });
++}
++
++/// The Background window, when it is open.
++pub fn window(ctx: &egui::Context) {
++    with(|s| s.window(ctx));
++}
++
++/// The part of a `tex`-sized picture that fills `dest` without stretching.
++fn cover_uv(tex: egui::Vec2, dest: egui::Vec2) -> Rect {
++    if tex.x <= 0.0 || tex.y <= 0.0 || dest.x <= 0.0 || dest.y <= 0.0 {
++        return Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
++    }
++    let (ta, da) = (tex.x / tex.y, dest.x / dest.y);
++    if ta > da {
++        let shown = da / ta;
++        let off = (1.0 - shown) / 2.0;
++        Rect::from_min_max(egui::pos2(off, 0.0), egui::pos2(1.0 - off, 1.0))
++    } else {
++        let shown = ta / da;
++        let off = (1.0 - shown) / 2.0;
++        Rect::from_min_max(egui::pos2(0.0, off), egui::pos2(1.0, 1.0 - off))
++    }
++}
++
++impl State {
++    fn texture(&self) -> Option<&TextureHandle> {
++        match &self.media {
++            Media::None => None,
++            Media::Image(t) => Some(t),
++            #[cfg(not(target_arch = "wasm32"))]
++            Media::Video(v) => v.tex.as_ref(),
++        }
++    }
++
++    fn tick(&mut self, ctx: &egui::Context) {
++        if !self.loaded {
++            self.loaded = true;
++            self.cfg = read_config();
++        }
++        // A file dropped on the window counts only while the Background window is open,
++        // so dropping places and assets elsewhere is never taken for a background.
++        if self.open {
++            let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
++            if let Some(p) = dropped.into_iter().find(|p| kind_of(p).is_some()) {
++                self.choose(&p);
++            }
++        }
++        let picked = self.picked.lock().ok().and_then(|mut slot| slot.take());
++        if let Some(p) = picked {
++            self.choose(&p);
++        }
++        if self.cfg.file != self.media_for {
++            self.rebuild(ctx);
++        }
++        #[cfg(not(target_arch = "wasm32"))]
++        {
++            if let Media::Video(v) = &mut self.media {
++                v.pump(ctx);
++                if self.cfg.enabled {
++                    ctx.request_repaint_after(VIDEO_REPAINT);
++                }
++            }
++        }
++        if self.dirty && !ctx.input(|i| i.pointer.any_down()) {
++            self.dirty = false;
++            self.save();
++        }
++    }
++
++    /// Builds `media` from `cfg.file`.
++    fn rebuild(&mut self, ctx: &egui::Context) {
++        self.media = Media::None;
++        self.media_for = self.cfg.file.clone();
++        if self.cfg.file.is_empty() {
++            return;
++        }
++        let path = store_dir().join(&self.cfg.file);
++        let built: Result<Media, String> = match kind_of(&path) {
++            Some(Kind::Image) => load_image(ctx, &path).map(Media::Image),
++            #[cfg(not(target_arch = "wasm32"))]
++            Some(Kind::Video) => Video::start(&path).map(Media::Video),
++            _ => Err("Pick a PNG, JPEG or WebM file.".into()),
++        };
++        match built {
++            Ok(m) => {
++                self.media = m;
++                self.error = None;
++            }
++            Err(e) => self.error = Some(e),
++        }
++    }
++
++    /// Takes `src` as the background: copied into the config folder.
++    fn choose(&mut self, src: &Path) {
++        if kind_of(src).is_none() {
++            self.error = Some(match src.extension().and_then(|e| e.to_str()) {
++                Some("mp4" | "mov" | "mkv" | "gif" | "webp") => {
++                    "Only PNG, JPEG and WebM (VP8/VP9) work. Convert a video with: ffmpeg -i in.mp4 -c:v libvpx-vp9 -an out.webm".to_owned()
++                }
++                _ => "Pick a PNG, JPEG or WebM file.".to_owned(),
++            });
++            return;
++        }
++        let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
++        let name = format!("background.{ext}");
++        let folder = store_dir();
++        let dst = folder.join(&name);
++        let copied = std::fs::create_dir_all(&folder).and_then(|_| if src == dst { Ok(()) } else { std::fs::copy(src, &dst).map(|_| ()) });
++        if let Err(e) = copied {
++            self.error = Some(format!("Could not store the file: {e}"));
++            return;
++        }
++        for other in ["png", "jpg", "jpeg", "webm"] {
++            if other != ext {
++                let _ = std::fs::remove_file(folder.join(format!("background.{other}")));
++            }
++        }
++        self.cfg.file = name;
++        self.cfg.enabled = true;
++        self.media_for.clear();
++        self.error = None;
++        self.save();
++    }
++
++    fn clear(&mut self) {
++        let _ = std::fs::remove_dir_all(store_dir());
++        self.cfg.file.clear();
++        self.media = Media::None;
++        self.media_for.clear();
++        self.error = None;
++        self.save();
++    }
++
++    fn save(&self) {
++        let _ = std::fs::create_dir_all(dir());
++        if let Ok(text) = serde_json::to_string_pretty(&self.cfg) {
++            let _ = std::fs::write(config_path(), text);
++        }
++    }
++
++    #[cfg(not(target_arch = "wasm32"))]
++    fn browse(&self, ctx: &egui::Context) {
++        type Fut = std::pin::Pin<Box<dyn std::future::Future<Output = Option<rfd::FileHandle>> + Send>>;
++        // Made here, on the UI thread (macOS needs that) and awaited on a worker.
++        let dialog = rfd::AsyncFileDialog::new().add_filter("Image or video", &["png", "jpg", "jpeg", "webm"]);
++        let fut: Fut = Box::pin(dialog.pick_file());
++        let slot = self.picked.clone();
++        let ctx = ctx.clone();
++        let _ = std::thread::Builder::new().name("background-dialog".into()).spawn(move || {
++            if let Some(handle) = pollster::block_on(fut) {
++                if let Ok(mut s) = slot.lock() {
++                    *s = Some(handle.path().to_path_buf());
++                }
++            }
++            ctx.request_repaint();
++        });
++    }
++
++    fn window(&mut self, ctx: &egui::Context) {
++        if !self.open {
++            return;
++        }
++        let mut open = true;
++        egui::Window::new("Background")
++            .open(&mut open)
++            .collapsible(false)
++            .resizable(false)
++            .default_width(340.0)
++            .show(ctx, |ui| {
++                ui.label("Show a picture or a looping video behind the whole window.");
++                ui.add_space(4.0);
++                if ui.checkbox(&mut self.cfg.enabled, "Show background").changed() {
++                    self.dirty = true;
++                }
++                let current = if self.cfg.file.is_empty() { "none".to_owned() } else { self.cfg.file.clone() };
++                ui.label(format!("File: {current}"));
++                ui.horizontal(|ui| {
++                    #[cfg(not(target_arch = "wasm32"))]
++                    {
++                        if ui.button("Choose file…").clicked() {
++                            self.browse(ui.ctx());
++                        }
++                    }
++                    if !self.cfg.file.is_empty() && ui.button("Remove").clicked() {
++                        self.clear();
++                    }
++                });
++                ui.horizontal(|ui| {
++                    ui.add(
++                        egui::TextEdit::singleline(&mut self.path_input)
++                            .hint_text("or paste a file path")
++                            .desired_width(220.0),
++                    );
++                    if ui.button("Use").clicked() {
++                        let p = PathBuf::from(self.path_input.trim());
++                        self.choose(&p);
++                    }
++                });
++                ui.label(
++                    egui::RichText::new("PNG, JPEG, or WebM (VP8/VP9). You can also drop a file on the window.")
++                        .small()
++                        .weak(),
++                );
++                ui.add_space(6.0);
++                if ui.add(egui::Slider::new(&mut self.cfg.dim, 0.0..=0.9).text("Dim")).changed() {
++                    self.dirty = true;
++                }
++                if ui
++                    .add(egui::Slider::new(&mut self.cfg.panel_opacity, 0.05..=1.0).text("Panel opacity"))
++                    .changed()
++                {
++                    self.dirty = true;
++                }
++                if let Some(e) = &self.error {
++                    ui.add_space(4.0);
++                    ui.colored_label(Color32::from_rgb(240, 96, 86), e);
++                }
++            });
++        if !open {
++            self.open = false;
++            self.save();
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn file_kinds() {
++        assert!(kind_of(Path::new("a.PNG")) == Some(Kind::Image));
++        assert!(kind_of(Path::new("a.jpeg")) == Some(Kind::Image));
++        assert!(kind_of(Path::new("a.webm")) == Some(Kind::Video));
++        assert!(kind_of(Path::new("a.mp4")).is_none());
++        assert!(kind_of(Path::new("noext")).is_none());
++    }
++
++    #[test]
++    fn cover_fills_the_destination() {
++        // A wide picture in a square: the sides are cropped, the full height is used.
++        let uv = cover_uv(egui::vec2(200.0, 100.0), egui::vec2(100.0, 100.0));
++        assert!((uv.min.x - 0.25).abs() < 1e-5 && (uv.max.x - 0.75).abs() < 1e-5);
++        assert!(uv.min.y == 0.0 && uv.max.y == 1.0);
++        // A tall picture in a square: the top and bottom are cropped.
++        let uv = cover_uv(egui::vec2(100.0, 200.0), egui::vec2(100.0, 100.0));
++        assert!((uv.min.y - 0.25).abs() < 1e-5 && (uv.max.y - 0.75).abs() < 1e-5);
++        // Same shape: everything shows.
++        let uv = cover_uv(egui::vec2(160.0, 90.0), egui::vec2(1600.0, 900.0));
++        assert!(uv.min.x.abs() < 1e-5 && (uv.max.x - 1.0).abs() < 1e-5);
++    }
++
++    #[test]
++    fn config_survives_a_round_trip_and_missing_fields() {
++        let c: Config = serde_json::from_str(r#"{"file":"background.png"}"#).unwrap();
++        assert_eq!(c.file, "background.png");
++        assert!(c.enabled && c.dim > 0.0 && c.panel_opacity < 1.0);
++        let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
++        assert_eq!(back.file, c.file);
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 837f60e..dc44971 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -51,6 +51,7 @@ pub use rustudio_player::{account, asset_report, emote_wheel, game, game_view, k
+ pub mod frame_watchdog;
+ pub mod class_icons;
+ pub mod christmas;
++pub mod background;
+ #[cfg(not(target_arch = "wasm32"))]
+ pub mod bin_dump;
+ #[cfg(unix)]
+diff --git a/src/mobile_ui.rs b/src/mobile_ui.rs
+index 49a2986..eba871b 100644
+--- a/src/mobile_ui.rs
++++ b/src/mobile_ui.rs
+@@ -12472,6 +12472,10 @@ impl Editor {
+                                             rustudio_core::rustudio_settings::set_classic_thumbstick(classic_on);
+                                             android_bridge::haptic(HapticKind::Tick);
+                                         }
++                                        if ui.add_sized([inner_w, 30.0], egui::Button::new("Background image / video…")).clicked() {
++                                            crate::background::open();
++                                            android_bridge::haptic(HapticKind::Tick);
++                                        }
+                                         if layout_dirty {
+                                             android_bridge::save_mobile_layout(&self.mobile_ui.layout);
+                                         }
+diff --git a/src/studio_actions.rs b/src/studio_actions.rs
+index 620f6b6..73e1beb 100644
+--- a/src/studio_actions.rs
++++ b/src/studio_actions.rs
+@@ -341,6 +341,7 @@ impl Editor {
+             "show_grid" => (true, Some(self.show_grid)),
+             "wireframe" => (true, Some(self.show_wireframe)),
+             "mobile_ui" => (true, Some(rustudio_core::rustudio_settings::mobile_ui())),
++            "background" => (true, None),
+             "virtual_keyboard" => (true, Some(self.mobile_ui.virtual_keyboard.enabled)),
+             "fly_pad" => (true, Some(rustudio_core::rustudio_settings::desktop_fly_pad())),
+             "customize_fly_pad" => (!rustudio_core::rustudio_settings::mobile_ui(), Some(self.mobile_ui.desktop_fly_customize)),
+@@ -945,6 +946,7 @@ impl Editor {
+                 let on = !rustudio_core::rustudio_settings::mobile_ui();
+                 rustudio_core::rustudio_settings::set_mobile_ui(on);
+             }
++            "background" => crate::background::open(),
+             "virtual_keyboard" => {
+                 let on = !self.mobile_ui.virtual_keyboard.enabled;
+                 self.mobile_ui.virtual_keyboard.set_enabled(on);
+diff --git a/src/studio_ui.rs b/src/studio_ui.rs
+index 482eb22..43444e7 100644
+--- a/src/studio_ui.rs
++++ b/src/studio_ui.rs
+@@ -465,6 +465,7 @@ pub const VIEW: &[M] = &[
+     I("Reset Zoom", "Ctrl+0", "zoom_reset"),
+     I("Viewport Fullscreen", "F11", "full_screen"),
+     I("Mobile UI", "", "mobile_ui"),
++    I("Background…", "", "background"),
+     I("Virtual Keyboard", "", "virtual_keyboard"),
+     Sub("Movement Gizmos", &[
+         I("Show Movement Gizmos", "", "fly_pad"),

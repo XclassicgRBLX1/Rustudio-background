@@ -1,0 +1,123 @@
+name: Android APK (custom background)
+
+# Builds rustudio with the custom-background patch (patches/) applied on top of
+# the upstream commit pinned in UPSTREAM_SHA, and uploads the APK as an artifact.
+on:
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: Target ABI (arm64-v8a for most phones, armeabi-v7a for 32-bit ARM, x86_64 for emulators, universal for arm64+x86_64)
+        required: false
+        default: arm64-v8a
+        type: choice
+        options:
+          - arm64-v8a
+          - armeabi-v7a
+          - x86_64
+          - universal
+      upstream_ref:
+        description: rustudio-org/rustudio commit to patch (empty = the one in UPSTREAM_SHA)
+        required: false
+        default: ''
+  pull_request:
+    paths:
+      - 'patches/**'
+      - 'UPSTREAM_SHA'
+      - '.github/workflows/android-apk.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'patches/**'
+      - 'UPSTREAM_SHA'
+      - '.github/workflows/android-apk.yml'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  ABI: ${{ inputs.abi || 'arm64-v8a' }}
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out this repository (patches and workflow)
+        uses: actions/checkout@v5
+        with:
+          path: fork
+
+      - name: Fetch upstream rustudio at the pinned commit
+        run: |
+          UP="${{ inputs.upstream_ref }}"
+          [ -n "$UP" ] || UP="$(tr -d '[:space:]' < fork/UPSTREAM_SHA)"
+          echo "Upstream commit: $UP"
+          git init upstream
+          git -C upstream remote add origin https://github.com/rustudio-org/rustudio
+          git -C upstream fetch --depth 1 origin "$UP"
+          git -C upstream checkout --detach FETCH_HEAD
+
+      - name: Apply the patches
+        working-directory: upstream
+        run: |
+          for p in ../fork/patches/*.patch; do
+            echo "Applying $p"
+            git apply --check "$p"
+            git apply "$p"
+          done
+          git status --short
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.ABI == 'x86_64' && 'x86_64-linux-android' || (env.ABI == 'armeabi-v7a' && 'armv7-linux-androideabi' || (env.ABI == 'universal' && 'aarch64-linux-android,x86_64-linux-android' || 'aarch64-linux-android')) }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: upstream
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android NDK 27 and SDK 35
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018"
+
+      - name: Build the Android APK
+        working-directory: upstream
+        run: |
+          chmod +x tools/android/build-apk.sh
+          case "$ABI" in
+            armeabi-v7a) tools/android/build-apk.sh --arm32 ;;
+            x86_64)      tools/android/build-apk.sh --x86_64 ;;
+            universal)   tools/android/build-apk.sh --universal ;;
+            *)           tools/android/build-apk.sh --arm64 ;;
+          esac
+
+      - name: Verify the APK
+        working-directory: upstream
+        run: |
+          APK=$(ls target/android/rustudio-*-"$ABI".apk | head -n 1)
+          test -f "$APK"
+          unzip -l "$APK" | grep -q 'classes.dex'
+          unzip -l "$APK" | grep -q 'assets/resources/api-dump.json'
+          case "$ABI" in
+            x86_64)      unzip -l "$APK" | grep -q 'lib/x86_64/librustudio_android.so' ;;
+            armeabi-v7a) unzip -l "$APK" | grep -q 'lib/armeabi-v7a/librustudio_android.so' ;;
+            *)           unzip -l "$APK" | grep -q 'lib/arm64-v8a/librustudio_android.so' ;;
+          esac
+          ls -lh "$APK"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-android-${{ env.ABI }}
+          path: upstream/target/android/rustudio-*-${{ env.ABI }}.apk
+          retention-days: 30
