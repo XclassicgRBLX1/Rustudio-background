@@ -6,13 +6,13 @@ This repository does not copy rustudio. It holds a patch and a GitHub Actions wo
 
 ## What the patch adds
 
-- **View > Background…** on desktop, and **Background image / video…** in the mobile menu (Controls tab), open a small settings window.
+- **Background…** opens a small settings window. It is the button at the bottom of **Studio Settings** (the gear on the start page, so it works before a place is open), **View > Background…** on desktop, and **Background image / video…** in the mobile menu's Controls tab.
 - **Image:** PNG or JPEG. **Video:** WebM (VP8/VP9), looped. Pick a file with *Choose file…*, paste a path, or drop a file on the window while the settings window is open.
 - **Dim** darkens the picture. **Panel opacity** sets how see-through the panels are (menus and popups stay solid).
 - The chosen file is copied into rustudio's config folder (`.../rustudio/background/`) and the settings go to `.../rustudio/background.json`, so moving the original does not matter. Remove it from the same window.
 - Tests, benches and screenshot runs ignore it and keep the solid theme.
 
-Changed files: `src/background.rs` (new), `crates/rustudio-engine/src/theme.rs` (panel opacity), and one-line hooks in `src/app.rs`, `src/lib.rs`, `src/studio_ui.rs`, `src/studio_actions.rs`, `src/mobile_ui.rs`.
+Changed files: `src/background.rs` (new), `crates/rustudio-engine/src/theme.rs` (panel opacity), and one-line hooks in `src/app.rs`, `src/lib.rs`, `src/studio_ui.rs`, `src/studio_actions.rs`, `src/studio_settings.rs`, `src/mobile_ui.rs`.
 
 ## Building the APK
 

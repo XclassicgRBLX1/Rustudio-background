@@ -667,6 +667,23 @@ index 620f6b6..73e1beb 100644
              "virtual_keyboard" => {
                  let on = !self.mobile_ui.virtual_keyboard.enabled;
                  self.mobile_ui.virtual_keyboard.set_enabled(on);
+diff --git a/src/studio_settings.rs b/src/studio_settings.rs
+index db55cf3..28e4a4b 100644
+--- a/src/studio_settings.rs
++++ b/src/studio_settings.rs
+@@ -927,6 +927,12 @@ impl Dialog {
+         if button(ui, Rect::from_center_size(Pos2::new(full.min.x + 4.0 + rw / 2.0, by), Vec2::new(rw, 24.0)), "studio_settings_reset", "Reset all settings") {
+             self.confirm_reset = true;
+         }
++        // rustudio's custom window background (src/background.rs), reachable from the start page too.
++        let bw = ui.fonts_mut(|f| f.layout_no_wrap("Background…".into(), font.clone(), c::text()).size().x) + 10.0;
++        let bg_r = Rect::from_center_size(Pos2::new(full.min.x + 4.0 + rw + 8.0 + bw / 2.0, by), Vec2::new(bw, 24.0));
++        if button(ui, bg_r, "studio_settings_background", "Background…") {
++            crate::background::open();
++        }
+         let close_r = Rect::from_center_size(Pos2::new(full.max.x - 4.0 - 37.0, by), Vec2::new(74.0, 24.0));
+         self.hits.push((Hit::Close, close_r));
+         if button(ui, close_r, "studio_settings_close", "Close") {
 diff --git a/src/studio_ui.rs b/src/studio_ui.rs
 index 482eb22..43444e7 100644
 --- a/src/studio_ui.rs
