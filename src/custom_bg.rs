@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use egui::{
-    Align, Align2, Color32, ColorImage, CornerRadius, FontId, Frame, LayerId, Layout, Margin, Pos2,
+    Align, Align2, Color32, ColorImage, CornerRadius, FontId, Frame, LayerId, Layout, Pos2,
     Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
 };
 use rustudio_core::rustudio_settings as rs;

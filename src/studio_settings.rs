@@ -1724,7 +1724,7 @@ impl Dialog {
                 if ui.small_button("Choose Image or Video…").clicked() {
                     self.open_custom_bg_picker_requested = true;
                 }
-                if rs::custom_bg_path().is_some() && ui.small_button("Clear Background").clicked() {
+                if crate::custom_bg::is_active() && ui.small_button("Clear Background").clicked() {
                     crate::custom_bg::clear_background();
                 }
                 ui.label(
