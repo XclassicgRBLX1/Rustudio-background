@@ -79,10 +79,10 @@ index 88cf258..3aebeb0 100644
              theme::apply(&ctx);
 diff --git a/src/background.rs b/src/background.rs
 new file mode 100644
-index 0000000..7ce388d
+index 0000000..1d807c7
 --- /dev/null
 +++ b/src/background.rs
-@@ -0,0 +1,537 @@
+@@ -0,0 +1,566 @@
 +//! A custom window background: an image (PNG / JPEG) or a looping WebM video
 +//! (VP8 / VP9) painted behind every panel. While one is on, the panel fills
 +//! turn translucent (`theme::set_panel_alpha`) so it shows through.
@@ -94,9 +94,10 @@ index 0000000..7ce388d
 +//! `<config>/rustudio/background.json`; like the other saved preferences they
 +//! are read only for runs a person drives, never for tests or screenshots.
 +//!
-+//! Video is decoded on its own thread with the engine's libvpx loader
-+//! (`media_video.rs`), so it needs libvpx on the device. Without it (the
-+//! Android build does not bundle one) the window says so and an image works.
++//! Video is decoded on its own thread. On Android that is the phone's own
++//! hardware decoder through `libmediandk` (`background_android.rs`: MP4, MOV,
++//! MKV, WebM and so on). Elsewhere it is the engine's libvpx loader
++//! (`media_video.rs`), which plays WebM (VP8 / VP9) and needs libvpx installed.
 +
 +use std::path::{Path, PathBuf};
 +use std::sync::{Arc, Mutex};
@@ -112,10 +113,15 @@ index 0000000..7ce388d
 +#[cfg(any(target_os = "ios", target_os = "android"))]
 +use rustudio_core::ios_dialog as rfd;
 +
++#[cfg(target_os = "android")]
++const VIDEO_HINT: &str = "PNG, JPEG, or a video (MP4, WebM, MOV, MKV) that your phone can play.";
++#[cfg(not(target_os = "android"))]
++const VIDEO_HINT: &str = "PNG, JPEG, or WebM (VP8/VP9). You can also drop a file on the window.";
++
 +/// Largest side kept for an image texture; bigger pictures are shrunk on load.
 +const MAX_IMAGE_SIDE: u32 = 2560;
 +/// Largest side of a decoded video frame uploaded to the GPU.
-+#[cfg(not(target_arch = "wasm32"))]
++#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 +const MAX_VIDEO_SIDE: u32 = 960;
 +#[cfg(not(target_arch = "wasm32"))]
 +const VIDEO_REPAINT: Duration = Duration::from_millis(33);
@@ -153,6 +159,9 @@ index 0000000..7ce388d
 +    match p.extension()?.to_str()?.to_ascii_lowercase().as_str() {
 +        "png" | "jpg" | "jpeg" => Some(Kind::Image),
 +        "webm" => Some(Kind::Video),
++        // The system decoders on Android read these too; elsewhere they are
++        // refused with a hint when the video starts.
++        "mp4" | "m4v" | "mov" | "3gp" | "mkv" => Some(Kind::Video),
 +        _ => None,
 +    }
 +}
@@ -207,10 +216,17 @@ index 0000000..7ce388d
 +    seen: u64,
 +}
 +
++/// What a decoder thread and the UI share.
 +#[cfg(not(target_arch = "wasm32"))]
-+struct VideoShared {
-+    stop: AtomicBool,
-+    frame: Mutex<Option<(u64, [usize; 2], Vec<u8>)>>,
++pub(crate) struct VideoShared {
++    /// Set when the video is dropped; the thread then ends.
++    pub(crate) stop: AtomicBool,
++    /// The newest RGBA frame: (sequence number, size, pixels).
++    pub(crate) frame: Mutex<Option<(u64, [usize; 2], Vec<u8>)>>,
++    /// Counts frames for threads that have no sequence of their own.
++    pub(crate) seq: std::sync::atomic::AtomicU64,
++    /// Why playback stopped, shown in the Background window.
++    pub(crate) error: Mutex<Option<String>>,
 +}
 +
 +#[cfg(not(target_arch = "wasm32"))]
@@ -223,7 +239,26 @@ index 0000000..7ce388d
 +#[cfg(not(target_arch = "wasm32"))]
 +impl Video {
 +    fn start(path: &Path) -> Result<Video, String> {
++        let shared = Arc::new(VideoShared {
++            stop: AtomicBool::new(false),
++            frame: Mutex::new(None),
++            seq: std::sync::atomic::AtomicU64::new(0),
++            error: Mutex::new(None),
++        });
++        #[cfg(target_os = "android")]
++        crate::background_android::spawn(path.to_path_buf(), shared.clone())?;
++        #[cfg(not(target_os = "android"))]
++        Self::spawn_libvpx(path, &shared)?;
++        Ok(Video { shared, tex: None, seen: 0 })
++    }
++
++    /// WebM through the engine's libvpx loader.
++    #[cfg(not(target_os = "android"))]
++    fn spawn_libvpx(path: &Path, shared: &Arc<VideoShared>) -> Result<(), String> {
 +        use rustudio_engine::runtime::domains::media::video as vid;
++        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("webm")) {
++            return Err("Only WebM (VP8/VP9) videos play on this device. Convert with: ffmpeg -i in.mp4 -c:v libvpx-vp9 -an out.webm".into());
++        }
 +        if !vid::decoder_available() {
 +            return Err("This device has no libvpx, so a video background is not available here. Use an image instead.".into());
 +        }
@@ -239,10 +274,6 @@ index 0000000..7ce388d
 +            return Err("That WebM file has no video frames.".into());
 +        }
 +        let mut decoder = vid::Decoder::new(track.clone()).ok_or("The VP8/VP9 decoder could not start.")?;
-+        let shared = Arc::new(VideoShared {
-+            stop: AtomicBool::new(false),
-+            frame: Mutex::new(None),
-+        });
 +        let worker = shared.clone();
 +        std::thread::Builder::new()
 +            .name("background-video".into())
@@ -266,7 +297,7 @@ index 0000000..7ce388d
 +                }
 +            })
 +            .map_err(|e| format!("Could not start the video thread: {e}"))?;
-+        Ok(Video { shared, tex: None, seen: 0 })
++        Ok(())
 +    }
 +
 +    /// Uploads the worker's newest frame when there is one.
@@ -417,6 +448,9 @@ index 0000000..7ce388d
 +        {
 +            if let Media::Video(v) = &mut self.media {
 +                v.pump(ctx);
++                if let Some(e) = v.shared.error.lock().ok().and_then(|mut e| e.take()) {
++                    self.error = Some(e);
++                }
 +                if self.cfg.enabled {
 +                    ctx.request_repaint_after(VIDEO_REPAINT);
 +                }
@@ -440,7 +474,7 @@ index 0000000..7ce388d
 +            Some(Kind::Image) => load_image(ctx, &path).map(Media::Image),
 +            #[cfg(not(target_arch = "wasm32"))]
 +            Some(Kind::Video) => Video::start(&path).map(Media::Video),
-+            _ => Err("Pick a PNG, JPEG or WebM file.".into()),
++            _ => Err("Pick a PNG, JPEG, MP4 or WebM file.".into()),
 +        };
 +        match built {
 +            Ok(m) => {
@@ -455,10 +489,8 @@ index 0000000..7ce388d
 +    fn choose(&mut self, src: &Path) {
 +        if kind_of(src).is_none() {
 +            self.error = Some(match src.extension().and_then(|e| e.to_str()) {
-+                Some("mp4" | "mov" | "mkv" | "gif" | "webp") => {
-+                    "Only PNG, JPEG and WebM (VP8/VP9) work. Convert a video with: ffmpeg -i in.mp4 -c:v libvpx-vp9 -an out.webm".to_owned()
-+                }
-+                _ => "Pick a PNG, JPEG or WebM file.".to_owned(),
++                Some("gif" | "webp") => "Animated GIF / WebP are not supported. Use a PNG or JPEG, or an MP4 / WebM video.".to_owned(),
++                _ => "Pick a PNG, JPEG, MP4 or WebM file.".to_owned(),
 +            });
 +            return;
 +        }
@@ -471,7 +503,7 @@ index 0000000..7ce388d
 +            self.error = Some(format!("Could not store the file: {e}"));
 +            return;
 +        }
-+        for other in ["png", "jpg", "jpeg", "webm"] {
++        for other in ["png", "jpg", "jpeg", "webm", "mp4", "m4v", "mov", "3gp", "mkv"] {
 +            if other != ext {
 +                let _ = std::fs::remove_file(folder.join(format!("background.{other}")));
 +            }
@@ -503,7 +535,7 @@ index 0000000..7ce388d
 +    fn browse(&self, ctx: &egui::Context) {
 +        type Fut = std::pin::Pin<Box<dyn std::future::Future<Output = Option<rfd::FileHandle>> + Send>>;
 +        // Made here, on the UI thread (macOS needs that) and awaited on a worker.
-+        let dialog = rfd::AsyncFileDialog::new().add_filter("Image or video", &["png", "jpg", "jpeg", "webm"]);
++        let dialog = rfd::AsyncFileDialog::new().add_filter("Image or video", &["png", "jpg", "jpeg", "webm", "mp4", "m4v", "mov", "3gp", "mkv"]);
 +        let fut: Fut = Box::pin(dialog.pick_file());
 +        let slot = self.picked.clone();
 +        let ctx = ctx.clone();
@@ -557,11 +589,7 @@ index 0000000..7ce388d
 +                        self.choose(&p);
 +                    }
 +                });
-+                ui.label(
-+                    egui::RichText::new("PNG, JPEG, or WebM (VP8/VP9). You can also drop a file on the window.")
-+                        .small()
-+                        .weak(),
-+                );
++                ui.label(egui::RichText::new(VIDEO_HINT).small().weak());
 +                ui.add_space(6.0);
 +                if ui.add(egui::Slider::new(&mut self.cfg.dim, 0.0..=0.9).text("Dim")).changed() {
 +                    self.dirty = true;
@@ -593,7 +621,8 @@ index 0000000..7ce388d
 +        assert!(kind_of(Path::new("a.PNG")) == Some(Kind::Image));
 +        assert!(kind_of(Path::new("a.jpeg")) == Some(Kind::Image));
 +        assert!(kind_of(Path::new("a.webm")) == Some(Kind::Video));
-+        assert!(kind_of(Path::new("a.mp4")).is_none());
++        assert!(kind_of(Path::new("a.mp4")) == Some(Kind::Video));
++        assert!(kind_of(Path::new("a.gif")).is_none());
 +        assert!(kind_of(Path::new("noext")).is_none());
 +    }
 +
@@ -620,23 +649,517 @@ index 0000000..7ce388d
 +        assert_eq!(back.file, c.file);
 +    }
 +}
+diff --git a/src/background_android.rs b/src/background_android.rs
+new file mode 100644
+index 0000000..c0589dc
+--- /dev/null
++++ b/src/background_android.rs
+@@ -0,0 +1,472 @@
++//! Video decoding for the custom background on Android.
++//!
++//! The engine's libvpx loader has nothing to load on Android, so this decodes
++//! with the system codecs through the NDK's `libmediandk`: MP4 / M4V / MOV /
++//! 3GP / MKV / WebM with whatever the phone's hardware decoder supports
++//! (H.264, H.265, VP8, VP9, AV1 on newer phones).
++//!
++//! Pipeline: `AMediaExtractor` reads the compressed samples, an `AMediaCodec`
++//! decodes them onto the surface of an `AImageReader`, and each frame that is
++//! due is read back as YUV_420_888, downsampled to at most [`MAX_SIDE`] pixels
++//! on a side, rotated by the file's `rotation-degrees`, and converted to RGBA.
++//! The newest RGBA frame goes into the shared slot that `background.rs`
++//! uploads to a texture. At the end of the file the whole pipeline is built
++//! again, which loops the video.
++//!
++//! Reading through an `AImageReader` (rather than the codec's byte buffers)
++//! gives real row and pixel strides, so it does not depend on which colour
++//! format a particular chip happens to choose.
++
++use std::ffi::{c_char, c_void, CStr, CString};
++use std::fs::File;
++use std::os::fd::AsRawFd;
++use std::path::PathBuf;
++use std::ptr;
++use std::sync::atomic::Ordering;
++use std::sync::Arc;
++use std::time::{Duration, Instant};
++
++use crate::background::VideoShared;
++
++/// Largest side of a frame handed to the GPU.
++const MAX_SIDE: i32 = 960;
++/// Frames closer together than this are skipped (the background needs 30 fps, not 60).
++const MIN_FRAME_GAP: Duration = Duration::from_millis(30);
++/// A frame later than this is dropped instead of converted, to catch up.
++const LATE: Duration = Duration::from_millis(80);
++
++type Ptr = *mut c_void;
++
++const AIMAGE_FORMAT_YUV_420_888: i32 = 0x23;
++const BUFFER_FLAG_EOS: u32 = 4;
++const INFO_TRY_AGAIN_LATER: isize = -1;
++const SEEK_PREVIOUS_SYNC: i32 = 0;
++
++#[repr(C)]
++struct BufferInfo {
++    offset: i32,
++    size: i32,
++    presentation_time_us: i64,
++    flags: u32,
++}
++
++#[repr(C)]
++#[derive(Default)]
++struct CropRect {
++    left: i32,
++    top: i32,
++    right: i32,
++    bottom: i32,
++}
++
++#[link(name = "mediandk")]
++extern "C" {
++    fn AMediaExtractor_new() -> Ptr;
++    fn AMediaExtractor_delete(ex: Ptr) -> i32;
++    fn AMediaExtractor_setDataSourceFd(ex: Ptr, fd: i32, offset: i64, length: i64) -> i32;
++    fn AMediaExtractor_getTrackCount(ex: Ptr) -> usize;
++    fn AMediaExtractor_getTrackFormat(ex: Ptr, idx: usize) -> Ptr;
++    fn AMediaExtractor_selectTrack(ex: Ptr, idx: usize) -> i32;
++    fn AMediaExtractor_readSampleData(ex: Ptr, buf: *mut u8, capacity: usize) -> isize;
++    fn AMediaExtractor_getSampleTime(ex: Ptr) -> i64;
++    fn AMediaExtractor_advance(ex: Ptr) -> bool;
++    fn AMediaExtractor_seekTo(ex: Ptr, pos_us: i64, mode: i32) -> i32;
++
++    fn AMediaFormat_delete(f: Ptr) -> i32;
++    fn AMediaFormat_getString(f: Ptr, name: *const c_char, out: *mut *const c_char) -> bool;
++    fn AMediaFormat_getInt32(f: Ptr, name: *const c_char, out: *mut i32) -> bool;
++
++    fn AMediaCodec_createDecoderByType(mime: *const c_char) -> Ptr;
++    fn AMediaCodec_configure(codec: Ptr, format: Ptr, surface: Ptr, crypto: Ptr, flags: u32) -> i32;
++    fn AMediaCodec_start(codec: Ptr) -> i32;
++    fn AMediaCodec_stop(codec: Ptr) -> i32;
++    fn AMediaCodec_delete(codec: Ptr) -> i32;
++    fn AMediaCodec_dequeueInputBuffer(codec: Ptr, timeout_us: i64) -> isize;
++    fn AMediaCodec_getInputBuffer(codec: Ptr, idx: usize, out_size: *mut usize) -> *mut u8;
++    fn AMediaCodec_queueInputBuffer(codec: Ptr, idx: usize, offset: libc::off_t, size: usize, time: u64, flags: u32) -> i32;
++    fn AMediaCodec_dequeueOutputBuffer(codec: Ptr, info: *mut BufferInfo, timeout_us: i64) -> isize;
++    fn AMediaCodec_releaseOutputBuffer(codec: Ptr, idx: usize, render: bool) -> i32;
++
++    fn AImageReader_new(width: i32, height: i32, format: i32, max_images: i32, reader: *mut Ptr) -> i32;
++    fn AImageReader_delete(reader: Ptr);
++    fn AImageReader_getWindow(reader: Ptr, window: *mut Ptr) -> i32;
++    fn AImageReader_acquireLatestImage(reader: Ptr, image: *mut Ptr) -> i32;
++    fn AImage_delete(image: Ptr);
++    fn AImage_getWidth(image: Ptr, out: *mut i32) -> i32;
++    fn AImage_getHeight(image: Ptr, out: *mut i32) -> i32;
++    fn AImage_getCropRect(image: Ptr, rect: *mut CropRect) -> i32;
++    fn AImage_getPlaneData(image: Ptr, plane: i32, data: *mut *mut u8, len: *mut i32) -> i32;
++    fn AImage_getPlaneRowStride(image: Ptr, plane: i32, out: *mut i32) -> i32;
++    fn AImage_getPlanePixelStride(image: Ptr, plane: i32, out: *mut i32) -> i32;
++}
++
++// ---------------------------------------------------------------- RAII guards
++
++struct Extractor(Ptr);
++impl Drop for Extractor {
++    fn drop(&mut self) {
++        unsafe { AMediaExtractor_delete(self.0) };
++    }
++}
++
++struct Format(Ptr);
++impl Drop for Format {
++    fn drop(&mut self) {
++        unsafe { AMediaFormat_delete(self.0) };
++    }
++}
++impl Format {
++    fn int(&self, key: &str) -> Option<i32> {
++        let k = CString::new(key).ok()?;
++        let mut v = 0i32;
++        unsafe { AMediaFormat_getInt32(self.0, k.as_ptr(), &mut v) }.then_some(v)
++    }
++    fn string(&self, key: &str) -> Option<String> {
++        let k = CString::new(key).ok()?;
++        let mut p: *const c_char = ptr::null();
++        if unsafe { AMediaFormat_getString(self.0, k.as_ptr(), &mut p) } && !p.is_null() {
++            // The string belongs to the format; copy it out right away.
++            Some(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
++        } else {
++            None
++        }
++    }
++}
++
++struct Codec {
++    ptr: Ptr,
++    started: bool,
++}
++impl Drop for Codec {
++    fn drop(&mut self) {
++        unsafe {
++            if self.started {
++                AMediaCodec_stop(self.ptr);
++            }
++            AMediaCodec_delete(self.ptr);
++        }
++    }
++}
++
++struct Reader(Ptr);
++impl Drop for Reader {
++    fn drop(&mut self) {
++        unsafe { AImageReader_delete(self.0) };
++    }
++}
++
++struct Image(Ptr);
++impl Drop for Image {
++    fn drop(&mut self) {
++        unsafe { AImage_delete(self.0) };
++    }
++}
++
++// ---------------------------------------------------------------- the thread
++
++/// Starts the decoder thread. It runs until `shared.stop` is set; a failure is
++/// left in `shared.error` for the Background window to show.
++pub fn spawn(path: PathBuf, shared: Arc<VideoShared>) -> Result<(), String> {
++    std::thread::Builder::new()
++        .name("background-video".into())
++        .spawn(move || {
++            while !shared.stop.load(Ordering::Relaxed) {
++                match play_once(&path, &shared) {
++                    Ok(frames) if frames > 0 => {}
++                    Ok(_) => {
++                        fail(&shared, "The video had no frames the phone could decode.");
++                        return;
++                    }
++                    Err(e) => {
++                        fail(&shared, &e);
++                        return;
++                    }
++                }
++            }
++        })
++        .map(|_| ())
++        .map_err(|e| format!("Could not start the video thread: {e}"))
++}
++
++fn fail(shared: &VideoShared, msg: &str) {
++    if let Ok(mut e) = shared.error.lock() {
++        *e = Some(msg.to_owned());
++    }
++}
++
++/// Plays the file once from the start. Returns how many frames were shown.
++fn play_once(path: &PathBuf, shared: &VideoShared) -> Result<u32, String> {
++    let file = File::open(path).map_err(|e| format!("Could not open the video: {e}"))?;
++    let len = file.metadata().map_err(|e| format!("Could not read the video: {e}"))?.len() as i64;
++
++    let extractor = Extractor(unsafe { AMediaExtractor_new() });
++    if extractor.0.is_null() {
++        return Err("The system media extractor is not available.".into());
++    }
++    let st = unsafe { AMediaExtractor_setDataSourceFd(extractor.0, file.as_raw_fd(), 0, len) };
++    if st != 0 {
++        return Err(format!("The phone could not open that video (status {st})."));
++    }
++
++    // The first video track.
++    let tracks = unsafe { AMediaExtractor_getTrackCount(extractor.0) };
++    let mut found: Option<(usize, Format, String)> = None;
++    for i in 0..tracks {
++        let f = Format(unsafe { AMediaExtractor_getTrackFormat(extractor.0, i) });
++        if f.0.is_null() {
++            continue;
++        }
++        if let Some(m) = f.string("mime") {
++            if m.starts_with("video/") {
++                found = Some((i, f, m));
++                break;
++            }
++        }
++    }
++    let (track, format, mime) = found.ok_or("That file has no video track.")?;
++    let width = format.int("width").unwrap_or(0);
++    let height = format.int("height").unwrap_or(0);
++    if width <= 0 || height <= 0 {
++        return Err("The video has no size.".into());
++    }
++    let rotation = format.int("rotation-degrees").unwrap_or(0).rem_euclid(360);
++    if unsafe { AMediaExtractor_selectTrack(extractor.0, track) } != 0 {
++        return Err("Could not select the video track.".into());
++    }
++    unsafe { AMediaExtractor_seekTo(extractor.0, 0, SEEK_PREVIOUS_SYNC) };
++
++    // Decoded frames land on the image reader's surface.
++    let mut reader_ptr: Ptr = ptr::null_mut();
++    let st = unsafe { AImageReader_new(width, height, AIMAGE_FORMAT_YUV_420_888, 4, &mut reader_ptr) };
++    if st != 0 || reader_ptr.is_null() {
++        return Err(format!("Could not make the frame reader (status {st})."));
++    }
++    let reader = Reader(reader_ptr);
++    let mut window: Ptr = ptr::null_mut();
++    if unsafe { AImageReader_getWindow(reader.0, &mut window) } != 0 || window.is_null() {
++        return Err("Could not get the frame surface.".into());
++    }
++
++    let cmime = CString::new(mime.clone()).map_err(|_| "Bad video type.".to_owned())?;
++    let codec_ptr = unsafe { AMediaCodec_createDecoderByType(cmime.as_ptr()) };
++    if codec_ptr.is_null() {
++        return Err(format!("This phone has no decoder for {mime}."));
++    }
++    let mut codec = Codec {
++        ptr: codec_ptr,
++        started: false,
++    };
++    let st = unsafe { AMediaCodec_configure(codec.ptr, format.0, window, ptr::null_mut(), 0) };
++    if st != 0 {
++        return Err(format!("The {mime} decoder would not start (status {st})."));
++    }
++    if unsafe { AMediaCodec_start(codec.ptr) } != 0 {
++        return Err(format!("The {mime} decoder would not start."));
++    }
++    codec.started = true;
++
++    let mut info = BufferInfo {
++        offset: 0,
++        size: 0,
++        presentation_time_us: 0,
++        flags: 0,
++    };
++    let mut input_done = false;
++    let mut frames = 0u32;
++    let mut first_pts: Option<i64> = None;
++    let mut clock = Instant::now();
++    let mut last_shown: Option<Instant> = None;
++    let mut idle = 0u32;
++
++    while !shared.stop.load(Ordering::Relaxed) {
++        // Feed one compressed sample when the codec has room.
++        if !input_done {
++            let idx = unsafe { AMediaCodec_dequeueInputBuffer(codec.ptr, 0) };
++            if idx >= 0 {
++                let mut cap = 0usize;
++                let buf = unsafe { AMediaCodec_getInputBuffer(codec.ptr, idx as usize, &mut cap) };
++                if buf.is_null() {
++                    return Err("The decoder gave no input buffer.".into());
++                }
++                let n = unsafe { AMediaExtractor_readSampleData(extractor.0, buf, cap) };
++                if n < 0 {
++                    unsafe { AMediaCodec_queueInputBuffer(codec.ptr, idx as usize, 0, 0, 0, BUFFER_FLAG_EOS) };
++                    input_done = true;
++                } else {
++                    let t = unsafe { AMediaExtractor_getSampleTime(extractor.0) }.max(0) as u64;
++                    unsafe { AMediaCodec_queueInputBuffer(codec.ptr, idx as usize, 0, n as usize, t, 0) };
++                    unsafe { AMediaExtractor_advance(extractor.0) };
++                }
++            }
++        }
++
++        let out = unsafe { AMediaCodec_dequeueOutputBuffer(codec.ptr, &mut info, 5_000) };
++        if out == INFO_TRY_AGAIN_LATER {
++            idle += 1;
++            // Input is finished and nothing has come out for ~3 s: treat it as the end.
++            if input_done && idle > 600 {
++                break;
++            }
++            continue;
++        }
++        if out < 0 {
++            // Output format / buffers changed: nothing to do, the image reader reports sizes itself.
++            continue;
++        }
++        idle = 0;
++        let out = out as usize;
++        let eos = info.flags & BUFFER_FLAG_EOS != 0;
++        if info.size <= 0 && eos {
++            unsafe { AMediaCodec_releaseOutputBuffer(codec.ptr, out, false) };
++            break;
++        }
++
++        // Hold each frame until its presentation time.
++        let pts = info.presentation_time_us;
++        let first = *first_pts.get_or_insert_with(|| {
++            clock = Instant::now();
++            pts
++        });
++        let due = clock + Duration::from_micros((pts - first).max(0) as u64);
++        let now = Instant::now();
++        if due > now {
++            let mut left = due - now;
++            while left > Duration::ZERO && !shared.stop.load(Ordering::Relaxed) {
++                let step = left.min(Duration::from_millis(10));
++                std::thread::sleep(step);
++                left = left.saturating_sub(step);
++            }
++        }
++        let late = Instant::now().saturating_duration_since(due);
++        let skip = late > LATE || last_shown.is_some_and(|t| t.elapsed() < MIN_FRAME_GAP);
++        unsafe { AMediaCodec_releaseOutputBuffer(codec.ptr, out, !skip) };
++        if !skip {
++            if let Some(frame) = grab(&reader, rotation) {
++                frames += 1;
++                last_shown = Some(Instant::now());
++                if let Ok(mut slot) = shared.frame.lock() {
++                    let seq = shared.seq.fetch_add(1, Ordering::Relaxed) + 1;
++                    *slot = Some((seq, [frame.0, frame.1], frame.2));
++                }
++            }
++        }
++        if eos {
++            break;
++        }
++    }
++    Ok(frames)
++}
++
++/// Waits briefly for the frame just rendered, then converts it. `(width, height, RGBA)`.
++fn grab(reader: &Reader, rotation: i32) -> Option<(usize, usize, Vec<u8>)> {
++    let mut image: Ptr = ptr::null_mut();
++    for _ in 0..25 {
++        if unsafe { AImageReader_acquireLatestImage(reader.0, &mut image) } == 0 && !image.is_null() {
++            break;
++        }
++        image = ptr::null_mut();
++        std::thread::sleep(Duration::from_millis(2));
++    }
++    if image.is_null() {
++        return None;
++    }
++    let image = Image(image);
++    convert(&image, rotation)
++}
++
++struct Plane<'a> {
++    data: &'a [u8],
++    row: usize,
++    pixel: usize,
++}
++
++impl Plane<'_> {
++    #[inline]
++    fn at(&self, x: usize, y: usize) -> Option<u8> {
++        self.data.get(y * self.row + x * self.pixel).copied()
++    }
++}
++
++fn plane(image: &Image, i: i32) -> Option<Plane<'_>> {
++    let (mut data, mut len, mut row, mut pixel) = (ptr::null_mut::<u8>(), 0i32, 0i32, 0i32);
++    unsafe {
++        if AImage_getPlaneData(image.0, i, &mut data, &mut len) != 0
++            || AImage_getPlaneRowStride(image.0, i, &mut row) != 0
++            || AImage_getPlanePixelStride(image.0, i, &mut pixel) != 0
++        {
++            return None;
++        }
++    }
++    if data.is_null() || len <= 0 || row <= 0 || pixel <= 0 {
++        return None;
++    }
++    // The slice lives as long as the image, which `Plane` borrows.
++    Some(Plane {
++        data: unsafe { std::slice::from_raw_parts(data, len as usize) },
++        row: row as usize,
++        pixel: pixel as usize,
++    })
++}
++
++fn convert(image: &Image, rotation: i32) -> Option<(usize, usize, Vec<u8>)> {
++    let (mut w, mut h) = (0i32, 0i32);
++    unsafe {
++        if AImage_getWidth(image.0, &mut w) != 0 || AImage_getHeight(image.0, &mut h) != 0 {
++            return None;
++        }
++    }
++    let mut crop = CropRect::default();
++    let have_crop = unsafe { AImage_getCropRect(image.0, &mut crop) } == 0 && crop.right > crop.left && crop.bottom > crop.top;
++    let (x0, y0, cw, ch) = if have_crop {
++        (
++            crop.left.max(0) as usize,
++            crop.top.max(0) as usize,
++            (crop.right - crop.left) as usize,
++            (crop.bottom - crop.top) as usize,
++        )
++    } else {
++        (0, 0, w.max(0) as usize, h.max(0) as usize)
++    };
++    if cw < 2 || ch < 2 {
++        return None;
++    }
++    let (py, pu, pv) = (plane(image, 0)?, plane(image, 1)?, plane(image, 2)?);
++    Some(yuv_to_rgba(&py, &pu, &pv, (x0, y0, cw, ch), rotation))
++}
++
++/// Samples the cropped region every `step` pixels, rotates it clockwise by
++/// `rotation` degrees and converts it to RGBA.
++fn yuv_to_rgba(py: &Plane, pu: &Plane, pv: &Plane, region: (usize, usize, usize, usize), rotation: i32) -> (usize, usize, Vec<u8>) {
++    let (x0, y0, cw, ch) = region;
++    let step = (cw.max(ch) as i32 + MAX_SIDE - 1) / MAX_SIDE;
++    let step = step.max(1) as usize;
++    let (dw, dh) = (cw / step, ch / step);
++    let (ow, oh) = if rotation == 90 || rotation == 270 { (dh, dw) } else { (dw, dh) };
++    // BT.709 for HD, BT.601 below that; limited range either way.
++    let (cr, cgu, cgv, cb) = if cw >= 1280 || ch >= 720 { (459, 55, 136, 541) } else { (409, 100, 208, 516) };
++
++    let mut out = vec![255u8; ow * oh * 4];
++    for oy in 0..oh {
++        for ox in 0..ow {
++            let (sx, sy) = match rotation {
++                90 => (oy, dh - 1 - ox),
++                180 => (dw - 1 - ox, dh - 1 - oy),
++                270 => (dw - 1 - oy, ox),
++                _ => (ox, oy),
++            };
++            let (x, y) = (x0 + sx * step, y0 + sy * step);
++            let yy = py.at(x, y).unwrap_or(16) as i32;
++            let uu = pu.at(x / 2, y / 2).unwrap_or(128) as i32 - 128;
++            let vv = pv.at(x / 2, y / 2).unwrap_or(128) as i32 - 128;
++            let c = (yy - 16).max(0) * 298;
++            let r = (c + cr * vv + 128) >> 8;
++            let g = (c - cgu * uu - cgv * vv + 128) >> 8;
++            let b = (c + cb * uu + 128) >> 8;
++            let o = (oy * ow + ox) * 4;
++            out[o] = r.clamp(0, 255) as u8;
++            out[o + 1] = g.clamp(0, 255) as u8;
++            out[o + 2] = b.clamp(0, 255) as u8;
++        }
++    }
++    (ow, oh, out)
++}
 diff --git a/src/lib.rs b/src/lib.rs
-index 837f60e..dc44971 100644
+index 837f60e..ceb0bd3 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -51,6 +51,7 @@ pub use rustudio_player::{account, asset_report, emote_wheel, game, game_view, k
+@@ -51,6 +51,9 @@ pub use rustudio_player::{account, asset_report, emote_wheel, game, game_view, k
  pub mod frame_watchdog;
  pub mod class_icons;
  pub mod christmas;
 +pub mod background;
++#[cfg(target_os = "android")]
++pub mod background_android;
  #[cfg(not(target_arch = "wasm32"))]
  pub mod bin_dump;
  #[cfg(unix)]
 diff --git a/src/mobile_ui.rs b/src/mobile_ui.rs
-index 49a2986..eba871b 100644
+index 49a2986..f74c95d 100644
 --- a/src/mobile_ui.rs
 +++ b/src/mobile_ui.rs
-@@ -12472,6 +12472,10 @@ impl Editor {
+@@ -12418,6 +12418,13 @@ impl Editor {
+                                                 close = true;
+                                             }
+                                         });
++                                        ui.horizontal(|ui| {
++                                            ui.spacing_mut().item_spacing.x = gap;
++                                            if menu_tile(ui, inner_w, th, "photo", "Background Image / Video") {
++                                                action = Some("background");
++                                                close = true;
++                                            }
++                                        });
+                                         ui.horizontal(|ui| {
+                                             ui.spacing_mut().item_spacing.x = gap;
+                                             let dev_label = if self.device_sim.shown { "Device Sim (On)" } else { "Device Simulator" };
+@@ -12472,6 +12479,10 @@ impl Editor {
                                              rustudio_core::rustudio_settings::set_classic_thumbstick(classic_on);
                                              android_bridge::haptic(HapticKind::Tick);
                                          }
@@ -647,6 +1170,48 @@ index 49a2986..eba871b 100644
                                          if layout_dirty {
                                              android_bridge::save_mobile_layout(&self.mobile_ui.layout);
                                          }
+diff --git a/src/start_page.rs b/src/start_page.rs
+index e6b7fa8..ca532c0 100644
+--- a/src/start_page.rs
++++ b/src/start_page.rs
+@@ -1251,6 +1251,11 @@ impl Editor {
+             if settings.clicked() {
+                 todo.push(Do::Settings);
+             }
++            let background = icon(ui, "photo", "Background image / video", false);
++            self.ui_rects.insert("background", background.rect);
++            if background.clicked() {
++                crate::background::open();
++            }
+             let search = ui.add(
+                 egui::TextEdit::singleline(&mut self.start.search)
+                     .id(egui::Id::new("start_page_search"))
+diff --git a/src/start_page/mobile.rs b/src/start_page/mobile.rs
+index 4e0a12e..17d6d9b 100644
+--- a/src/start_page/mobile.rs
++++ b/src/start_page/mobile.rs
+@@ -773,6 +773,21 @@ impl Editor {
+                         todo.push(Do::Account);
+                     }
+ 
++                    // Circular Background button (opens the background image / video window).
++                    let (br, bresp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
++                    self.ui_rects.insert("background", br);
++                    let bg_active = bresp.hovered() || bresp.is_pointer_button_down_on();
++                    {
++                        let bp = ui.painter();
++                        bp.circle_filled(br.center(), 18.0, if bg_active { card_hover_bg() } else { secondary_btn_bg() });
++                        bp.circle_stroke(br.center(), 18.0, Stroke::new(1.0, if bg_active { theme::select() } else { card_border() }));
++                        ti::paint(bp, Rect::from_center_size(br.center(), Vec2::splat(17.0)), "photo", theme::text());
++                    }
++                    if bresp.on_hover_text("Background image / video").clicked() {
++                        crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
++                        crate::background::open();
++                    }
++
+                     // Circular Studio Settings button matching the Refresh button.
+                     let (sr, sresp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+                     self.ui_rects.insert("settings", sr);
 diff --git a/src/studio_actions.rs b/src/studio_actions.rs
 index 620f6b6..73e1beb 100644
 --- a/src/studio_actions.rs
