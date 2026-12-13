@@ -96,7 +96,8 @@ Download the latest build from the
   (`armeabi-v7a` for 32-bit ARM devices, `x86_64` for emulators/Chromebooks).
   Future updates install in-app.
 - **iOS / iPadOS (16+):** download `rustudio-*-ios.ipa` (ad-hoc signed, no JIT
-  required) from [web.rustudio.org/mobile](https://web.rustudio.org/mobile) or GitHub Releases and sideload it with SideStore, AltStore, Sideloadly, KSign,
+  required) from [web.rustudio.org/mobile](https://web.rustudio.org/mobile) or
+  GitHub Releases and sideload it with SideStore, AltStore, Sideloadly, KSign,
   or Feather.
 - **Web (desktop & mobile browsers):** try it at
   [web.rustudio.org](https://web.rustudio.org), or download `rustudio-web.tar.gz`
