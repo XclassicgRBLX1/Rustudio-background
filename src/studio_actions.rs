@@ -195,6 +195,7 @@ impl Editor {
             "auto_saves" => (!cfg!(target_arch = "wasm32"), Some(self.autosave.browser_open)),
             "customize_shortcuts" => (true, Some(self.plugin_bar.shortcuts.open)),
             "customize_theme" => (true, Some(self.ui.theme_customizer.open)),
+            "custom_background" => (true, Some(self.start.bg_modal)),
             "manage_addons" => (true, Some(self.ui.manage_addons.open)),
             "command_palette" => (true, Some(self.ui.command_palette.open)),
             a if a.starts_with("addon_panel:") || a.starts_with("addon_cmd:") => (true, None),
@@ -650,6 +651,7 @@ impl Editor {
             "studio_settings" => self.ui.studio_settings.open = true,
             "customize_shortcuts" => self.plugin_bar.shortcuts.open = true,
             "customize_theme" => self.ui.theme_customizer.open_for_active(),
+            "custom_background" => self.start.bg_modal = !self.start.bg_modal,
             "manage_addons" => self.ui.manage_addons.open = !self.ui.manage_addons.open,
             "command_palette" => self.ui.command_palette.toggle(),
             a if a.starts_with("addon_panel:") => {

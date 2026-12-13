@@ -6234,6 +6234,11 @@ impl RustudioApp {
         ed.shortcuts(&ctx);
 
         if rustudio_core::rustudio_settings::mobile_ui() {
+            if crate::custom_bg::is_editor_bg_active() && !ed.game.is_playing() {
+                crate::custom_bg::paint_start_background(&ctx);
+            } else {
+                crate::custom_bg::pause_when_hidden();
+            }
             ed.ui.play_client_frame_dt = dt;
             ed.mobile_editor_ui(ui, &ctx);
             ed.mobile_plugin_widgets_ui(&ctx);
@@ -6250,6 +6255,11 @@ impl RustudioApp {
             ed.debug_report_ui(&ctx);
             ed.plugins_ui(&ctx);
             ed.studio_settings_ui(&ctx);
+            match crate::custom_bg::show_modal(&ctx, &mut ed.start.bg_modal) {
+                crate::custom_bg::ModalAction::PickMedia => ed.start_custom_bg_dialog(),
+                crate::custom_bg::ModalAction::Clear => crate::custom_bg::clear_background(),
+                crate::custom_bg::ModalAction::None => {}
+            }
             ed.manage_addons_ui(&ctx);
             ed.addon_permissions_ui(&ctx);
             ed.addon_modals_ui(&ctx);
@@ -6282,6 +6292,19 @@ impl RustudioApp {
         }
 
         ed.game.cam.ndc_offset = glam::Vec2::ZERO;
+        if crate::custom_bg::is_editor_bg_active() && !ed.game.is_playing() {
+            crate::custom_bg::paint_start_background(&ctx);
+        } else {
+            crate::custom_bg::pause_when_hidden();
+        }
+        let editor_glass = crate::custom_bg::is_editor_glass() && !ed.game.is_playing();
+        let editor_bg_fill = |base: egui::Color32| {
+            if editor_glass {
+                crate::custom_bg::glass_fill(base, 0.04)
+            } else {
+                base
+            }
+        };
 
         ed.ui.space.update(&ctx);
         let compact = ed.ui.space.compact;
@@ -6316,7 +6339,7 @@ impl RustudioApp {
             egui::Panel::top("menu")
                 .frame(
                     egui::Frame::new()
-                        .fill(theme::menu_bar())
+                        .fill(editor_bg_fill(theme::menu_bar()))
                         .inner_margin(egui::Margin {
                             left: to_i8(6.0 + side_l),
                             right: to_i8(6.0 + side_r),
@@ -6334,7 +6357,7 @@ impl RustudioApp {
             egui::Panel::top("testbar")
                 .frame(
                     egui::Frame::new()
-                        .fill(theme::panel())
+                        .fill(editor_bg_fill(theme::panel()))
                         .inner_margin(egui::Margin {
                             left: to_i8(8.0 + side_l),
                             right: to_i8(8.0 + side_r),
@@ -6351,7 +6374,7 @@ impl RustudioApp {
                 egui::Panel::top("toolbar")
                     .frame(
                         egui::Frame::new()
-                            .fill(theme::panel())
+                            .fill(editor_bg_fill(theme::panel()))
                             .inner_margin(egui::Margin {
                                 left: to_i8(6.0 + side_l),
                                 right: to_i8(6.0 + side_r),
@@ -6388,7 +6411,7 @@ impl RustudioApp {
                 };
                 let mut bar = egui::Panel::bottom("status").frame(
                     egui::Frame::new()
-                        .fill(theme::panel_dark())
+                        .fill(editor_bg_fill(theme::panel_dark()))
                         .inner_margin(status_margin),
                 );
                 if touch_dev {
@@ -6421,7 +6444,12 @@ impl RustudioApp {
         let _dock_scope = rustudio_core::bench::scope("dock_panels");
         let windows: Vec<(String, String)> = self.panels.popped.iter().map(|w| (w.key.clone(), w.title())).collect();
         let mut dock_rect = egui::Rect::NOTHING;
-        let mut central_frame = egui::Frame::new().fill(theme::bg());
+        let dock_central_bg = if crate::custom_bg::is_editor_bg_active() && !self.ed.game.is_playing() {
+            egui::Color32::TRANSPARENT
+        } else {
+            theme::bg()
+        };
+        let mut central_frame = egui::Frame::new().fill(dock_central_bg);
         if dock_side_l > 0.0 || dock_side_r > 0.0 || dock_bot_pad > 0.0 {
             let to_i8 = |v: f32| v.round().clamp(0.0, 120.0) as i8;
             central_frame = central_frame.inner_margin(egui::Margin {
@@ -6442,7 +6470,7 @@ impl RustudioApp {
                     .flat_map(|(_, s)| s.iter_all_tabs().map(|(_, t)| *t).collect::<Vec<_>>())
                     .collect();
                 DockArea::new(&mut self.dock)
-                    .style(theme::dock_style(ui.style()))
+                    .style(crate::custom_bg::dock_style(ui.style()))
                     .show_add_buttons(false)
                     .show_leaf_collapse_buttons(false)
                     .show_leaf_close_all_buttons(false)
@@ -6655,6 +6683,11 @@ impl RustudioApp {
         ed.debug_report_ui(&ctx);
         ed.plugins_ui(&ctx);
         ed.studio_settings_ui(&ctx);
+        match crate::custom_bg::show_modal(&ctx, &mut ed.start.bg_modal) {
+            crate::custom_bg::ModalAction::PickMedia => ed.start_custom_bg_dialog(),
+            crate::custom_bg::ModalAction::Clear => crate::custom_bg::clear_background(),
+            crate::custom_bg::ModalAction::None => {}
+        }
         ed.manage_addons_ui(&ctx);
         ed.addon_permissions_ui(&ctx);
         ed.addon_modals_ui(&ctx);

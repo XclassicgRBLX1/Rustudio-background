@@ -415,6 +415,7 @@ pub const FILE: &[M] = &[
     I("Beta Features", "", "beta_features"),
     I("Customize Shortcuts", "", "customize_shortcuts"),
     I("Customize Theme…", "", "customize_theme"),
+    I("Background & Liquid Glass…", "", "custom_background"),
     I("Manage Addons…", "", "manage_addons"),
     S,
     I("Open Auto Saves", "", "auto_saves"),
@@ -465,6 +466,7 @@ pub const VIEW: &[M] = &[
     I("Reset Zoom", "Ctrl+0", "zoom_reset"),
     I("Viewport Fullscreen", "F11", "full_screen"),
     I("Mobile UI", "", "mobile_ui"),
+    I("Background & Liquid Glass…", "", "custom_background"),
     I("Virtual Keyboard", "", "virtual_keyboard"),
     Sub("Movement Gizmos", &[
         I("Show Movement Gizmos", "", "fly_pad"),

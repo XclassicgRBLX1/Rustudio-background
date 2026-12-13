@@ -494,6 +494,14 @@ pub const OPTS: &[Opt] = &[
         kind: OptKind::IntRange { min: CUSTOM_BG_DIM_MIN, max: CUSTOM_BG_DIM_MAX, suffix: "%" },
     },
     Opt {
+        key: "custom_bg_in_editor",
+        cat: "Interface",
+        label: "Show background in Editor",
+        desc: "Applies the custom background and Liquid Glass surfaces to Desktop and Mobile Editor panels as well as the Start Page.",
+        env: "RUSTUDIO_EDITOR_BG",
+        kind: OptKind::Bool,
+    },
+    Opt {
         key: "solver",
         cat: "Physics",
         label: "Physics solver",
@@ -1418,6 +1426,7 @@ pub fn shown(o: &Opt) -> Shown {
         "custom_bg_glass" => Shown::Bool(custom_bg_glass()),
         "custom_bg_glass_opacity" => Shown::Int(custom_bg_glass_opacity_pct()),
         "custom_bg_dim" => Shown::Int(custom_bg_dim_pct()),
+        "custom_bg_in_editor" => Shown::Bool(custom_bg_in_editor()),
         "solver" => Shown::Choice(if solver_now() == SolverKind::Rapier { 1 } else { 0 }),
         "spin_guard" => Shown::Bool(spin_guard_now()),
         "client_link" => Shown::Bool(client_link_now()),
@@ -1458,7 +1467,10 @@ pub fn inactive(o: &Opt) -> Option<&'static str> {
     if o.key.starts_with("virtual_mouse_") && !virtual_mouse_enabled() {
         return Some("Turn on Virtual mouse pointer to adjust this setting.");
     }
-    if matches!(o.key, "custom_bg_glass" | "custom_bg_glass_opacity" | "custom_bg_dim")
+    if matches!(
+        o.key,
+        "custom_bg_glass" | "custom_bg_glass_opacity" | "custom_bg_dim" | "custom_bg_in_editor"
+    )
         && custom_bg_path().is_none()
     {
         return Some("Choose a Start Page background image or video first.");
@@ -1827,6 +1839,17 @@ pub fn set_custom_bg_dim_pct(pct: u64) {
         "custom_bg_dim",
         (clamped != CUSTOM_BG_DIM_DEFAULT).then(|| Value::from(clamped)),
     );
+}
+
+pub fn custom_bg_in_editor() -> bool {
+    resolve_bool_on_default(
+        env("RUSTUDIO_EDITOR_BG").as_deref(),
+        saved("custom_bg_in_editor").as_ref(),
+    )
+}
+
+pub fn set_custom_bg_in_editor(enabled: bool) {
+    set_bool("custom_bg_in_editor", enabled);
 }
 
 static VIRTUAL_MOUSE_RESET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

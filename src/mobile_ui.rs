@@ -1717,12 +1717,19 @@ pub(crate) fn glass_text(a: u8) -> Color32 {
 }
 
 fn glass_bg_alpha(opacity: f32) -> Color32 {
-    let a = (opacity.clamp(0.35, 1.0) * 245.0).round() as u8;
+    let eff = if crate::custom_bg::is_editor_glass() {
+        let user_op = rustudio_core::rustudio_settings::custom_bg_glass_opacity_pct() as f32 / 100.0;
+        (opacity * 0.35 + user_op * 0.65).clamp(0.18, 0.94)
+    } else {
+        opacity.clamp(0.35, 1.0)
+    };
+    let a = (eff * 245.0).round() as u8;
     glass_surface(a)
 }
 
 fn glass_border() -> Stroke {
-    Stroke::new(1.0, glass_ink(30))
+    let alpha = if crate::custom_bg::is_editor_glass() { 48 } else { 30 };
+    Stroke::new(1.0, glass_ink(alpha))
 }
 
 fn glass_frame(margin: Margin, rounding: u8, opacity: f32) -> Frame {
@@ -3908,8 +3915,13 @@ impl Editor {
         }
 
         // 1. Full-bleed 3D viewport!
+        let central_bg = if crate::custom_bg::is_editor_bg_active() && !playing {
+            Color32::TRANSPARENT
+        } else {
+            theme::bg()
+        };
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(theme::bg()))
+            .frame(Frame::new().fill(central_bg))
             .show(ui, |ui| {
                 if self.game.is_multi_window() {
                     if let Some(idx) = self.game.focused_play_client() {
@@ -12413,8 +12425,12 @@ impl Editor {
                                         });
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = gap;
-                                            if menu_tile(ui, inner_w, th, "user", "Avatar Settings") {
+                                            if menu_tile(ui, col_w, th, "user", "Avatar Settings") {
                                                 action = Some("avatar_settings");
+                                                close = true;
+                                            }
+                                            if menu_tile(ui, col_w, th, "photo", "Background & Glass") {
+                                                self.start.bg_modal = true;
                                                 close = true;
                                             }
                                         });

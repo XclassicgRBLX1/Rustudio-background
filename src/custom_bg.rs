@@ -97,6 +97,41 @@ pub fn is_glass() -> bool {
     is_active() && rs::custom_bg_glass()
 }
 
+/// True when the custom background should also show behind the Editor UI.
+pub fn is_editor_bg_active() -> bool {
+    is_active() && rs::custom_bg_in_editor()
+}
+
+/// True when Liquid Glass surfaces should be used inside the Editor UI.
+pub fn is_editor_glass() -> bool {
+    is_editor_bg_active() && rs::custom_bg_glass()
+}
+
+/// Returns an `egui_dock::Style` adapted with Liquid Glass translucent panels
+/// and crisp rim borders when editor background + Liquid Glass are active.
+pub fn dock_style(style: &egui::Style) -> egui_dock::Style {
+    let mut s = theme::dock_style(style);
+    if is_editor_glass() {
+        let rim = if theme::is_dark() {
+            Color32::from_white_alpha(44)
+        } else {
+            Color32::from_black_alpha(36)
+        };
+        s.tab_bar.bg_fill = glass_fill(theme::panel_dark(), 0.04);
+        s.tab_bar.hline_color = rim;
+        s.tab.active.bg_fill = glass_fill(theme::active_tab(), 0.14);
+        s.tab.active.outline_color = rim;
+        s.tab.focused.bg_fill = glass_fill(theme::active_tab(), 0.14);
+        s.tab.focused.outline_color = rim;
+        s.tab.hovered.bg_fill = glass_fill(theme::hover_bg(), 0.12);
+        s.tab.active_with_kb_focus = s.tab.active.clone();
+        s.tab.focused_with_kb_focus = s.tab.focused.clone();
+        s.tab.tab_body.bg_fill = glass_fill(theme::panel(), 0.04);
+        s.separator.color_idle = rim;
+    }
+    s
+}
+
 /// Computes `object-fit: cover` UV coordinates for a texture of `tex_size`
 /// rendered inside `rect`.
 pub fn cover_uv(tex_size: Vec2, rect: Rect) -> Rect {
@@ -471,6 +506,7 @@ pub fn show_modal(ctx: &egui::Context, open: &mut bool) -> ModalAction {
     let (tex, kind, loading, error) = sync_media_and_poll(ctx);
     let current_path = rs::custom_bg_path();
     let mut glass_on = rs::custom_bg_glass();
+    let mut editor_on = rs::custom_bg_in_editor();
     let mut glass_pct = rs::custom_bg_glass_opacity_pct();
     let mut dim_pct = rs::custom_bg_dim_pct();
 
@@ -524,7 +560,7 @@ pub fn show_modal(ctx: &egui::Context, open: &mut bool) -> ModalAction {
 
             ui.add_space(6.0);
             ui.label(
-                RichText::new("Set a custom photo or looping video behind the Start Page with translucent Liquid Glass panels.")
+                RichText::new("Set a custom photo or looping video behind the Start Page and Editor UI with translucent Liquid Glass panels.")
                     .size(12.5)
                     .color(theme::text_dim()),
             );
@@ -654,6 +690,18 @@ pub fn show_modal(ctx: &egui::Context, open: &mut bool) -> ModalAction {
                 .changed()
             {
                 rs::set_custom_bg_glass(glass_on);
+            }
+
+            if ui
+                .checkbox(
+                    &mut editor_on,
+                    RichText::new("Show background in Desktop & Mobile Editor")
+                        .size(13.5)
+                        .color(theme::text()),
+                )
+                .changed()
+            {
+                rs::set_custom_bg_in_editor(editor_on);
             }
 
             ui.add_space(6.0);
